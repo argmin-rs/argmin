@@ -320,8 +320,17 @@ where
         let ykbksk = yk.sub(&bksk);
         let skykbksk: F = sk.dot(&ykbksk);
 
-        let hessian_update =
-            skykbksk.abs() >= self.denominator_factor * sk.l2_norm() * skykbksk.l2_norm();
+        // Skipping rule (Nocedal & Wright, Ch. 6): only update if the denominator
+        // `s_k^T (y_k - B_k s_k)` is not too small compared to `||s_k|| * ||y_k - B_k s_k||`.
+        // Note that the second factor is the norm of the vector `y_k - B_k s_k`, not of the
+        // scalar denominator itself (whose norm is just its absolute value, which would reduce
+        // the rule to `1 >= denominator_factor * ||s_k||` and never skip near-orthogonal
+        // updates). The explicit finiteness/non-zero check covers the degenerate case
+        // `y_k - B_k s_k = 0` (e.g. `B_k` already exact), where both sides of the comparison
+        // are zero and `1 / b` would poison `B` with NaNs.
+        let hessian_update = skykbksk.is_finite()
+            && skykbksk != float!(0.0)
+            && skykbksk.abs() >= self.denominator_factor * sk.l2_norm() * ykbksk.l2_norm();
         let hessian = if hessian_update {
             let a: B = ykbksk.dot(&ykbksk);
             let b: F = sk.dot(&ykbksk);
@@ -545,5 +554,60 @@ mod tests {
                 assert_eq!(s.to_ne_bytes(), g.to_ne_bytes());
             }
         }
+    }
+
+    #[test]
+    fn test_exact_hessian_is_not_poisoned() {
+        // Quadratic `0.5 * (x0^2 + 100 * x1^2)` started with its exact Hessian
+        // `diag(1, 100)`: the first step reaches the optimum and `y - B s = 0`, so the
+        // SR1 denominator is exactly zero and the update must be skipped. Previously the
+        // skipping rule compared against the norm of the scalar denominator itself, both
+        // sides were zero, the update was applied, and `0 * (1 / 0)` turned the whole
+        // Hessian into NaNs.
+        #[derive(Clone, Copy)]
+        struct Quadratic {}
+
+        impl CostFunction for Quadratic {
+            type Param = Vec<f64>;
+            type Output = f64;
+            fn cost(&self, p: &Vec<f64>) -> Result<f64, Error> {
+                Ok(0.5 * (p[0] * p[0] + 100.0 * p[1] * p[1]))
+            }
+        }
+
+        impl Gradient for Quadratic {
+            type Param = Vec<f64>;
+            type Gradient = Vec<f64>;
+            fn gradient(&self, p: &Vec<f64>) -> Result<Vec<f64>, Error> {
+                Ok(vec![p[0], 100.0 * p[1]])
+            }
+        }
+
+        impl Hessian for Quadratic {
+            type Param = Vec<f64>;
+            type Hessian = Vec<Vec<f64>>;
+            fn hessian(&self, _p: &Vec<f64>) -> Result<Vec<Vec<f64>>, Error> {
+                Ok(vec![vec![1.0, 0.0], vec![0.0, 100.0]])
+            }
+        }
+
+        let subproblem = crate::solver::trustregion::Steihaug::new().with_max_iters(20);
+        let solver = SR1TrustRegion::new(subproblem).with_radius(100.0);
+
+        let res = Executor::new(Quadratic {}, solver)
+            .configure(|state| {
+                state
+                    .param(vec![1.0, 1.0])
+                    .hessian(vec![vec![1.0, 0.0], vec![0.0, 100.0]])
+                    .max_iters(100)
+            })
+            .run()
+            .unwrap();
+
+        assert!(res.state.get_cost().abs() < 1e-24);
+        let b = res.state.get_hessian().unwrap();
+        assert!(b.iter().flatten().all(|v| v.is_finite()));
+        assert!((b[0][0] - 1.0).abs() < 1e-12);
+        assert!((b[1][1] - 100.0).abs() < 1e-12);
     }
 }
