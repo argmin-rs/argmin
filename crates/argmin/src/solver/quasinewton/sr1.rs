@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 
 /// # Symmetric rank-one (SR1) method
 ///
-/// This method currently has problems: <https://github.com/argmin-rs/argmin/issues/221>.
+/// This method maintains an approximation of the *inverse* Hessian. Unlike BFGS, the SR1 update
+/// does not preserve positive definiteness, hence the search direction is not guaranteed to be a
+/// descent direction. For such problems, consider the trust region variant
+/// [`SR1TrustRegion`](crate::solver::quasinewton::SR1TrustRegion) instead.
 ///
 /// ## Requirements on the optimization problem
 ///
@@ -256,15 +259,21 @@ where
 
         let sk = xk1.sub(&param);
 
-        // let skmhkyk: P = sk.sub(&inv_hessian.dot(&yk));
-        // let a: H = skmhkyk.dot(&skmhkyk);
-        // let b: F = skmhkyk.dot(&yk);
-        let ykmbksk: P = yk.sub(&inv_hessian.dot(&sk));
-        let a: H = ykmbksk.dot(&ykmbksk);
-        let b: F = ykmbksk.dot(&sk);
+        // SR1 update of the inverse Hessian approximation `H` (Nocedal & Wright, Ch. 6):
+        // `H_{k+1} = H_k + (s_k - H_k y_k)(s_k - H_k y_k)^T / ((s_k - H_k y_k)^T y_k)`,
+        // which satisfies the secant equation `H_{k+1} y_k = s_k`. (The analogous formula with
+        // `y_k - B_k s_k` updates a Hessian approximation `B`, not its inverse.)
+        let skmhkyk: P = sk.sub(&inv_hessian.dot(&yk));
+        let a: H = skmhkyk.dot(&skmhkyk);
+        let b: F = skmhkyk.dot(&yk);
 
-        // let hessian_update = b.abs() >= self.r * yk.l2_norm() * skmhkyk.l2_norm();
-        let hessian_update = b.abs() >= self.denominator_factor * sk.l2_norm() * ykmbksk.l2_norm();
+        // Skipping rule (Nocedal & Wright, Ch. 6): only update if the denominator is not too
+        // small compared to `||y_k|| * ||s_k - H_k y_k||`. The explicit finiteness/non-zero check
+        // covers the degenerate case `s_k - H_k y_k = 0` (e.g. `H_k` already exact), where both
+        // sides of the comparison are zero and `1 / b` would poison `H` with NaNs.
+        let hessian_update = b.is_finite()
+            && b != float!(0.0)
+            && b.abs() >= self.denominator_factor * yk.l2_norm() * skmhkyk.l2_norm();
 
         if hessian_update {
             inv_hessian = inv_hessian.add(&a.mul(&(float!(1.0) / b)));
@@ -520,5 +529,95 @@ mod tests {
         for (s, g) in s_grad.iter().zip(gradient.iter()) {
             assert_eq!(s.to_ne_bytes(), g.to_ne_bytes());
         }
+    }
+
+    /// Quadratic `0.5 * (x0^2 + 100 * x1^2)` with Hessian `diag(1, 100)`.
+    #[derive(Clone, Copy)]
+    struct Quadratic {}
+
+    impl CostFunction for Quadratic {
+        type Param = Vec<f64>;
+        type Output = f64;
+        fn cost(&self, p: &Vec<f64>) -> Result<f64, Error> {
+            Ok(0.5 * (p[0] * p[0] + 100.0 * p[1] * p[1]))
+        }
+    }
+
+    impl Gradient for Quadratic {
+        type Param = Vec<f64>;
+        type Gradient = Vec<f64>;
+        fn gradient(&self, p: &Vec<f64>) -> Result<Vec<f64>, Error> {
+            Ok(vec![p[0], 100.0 * p[1]])
+        }
+    }
+
+    #[test]
+    fn test_update_maintains_inverse_hessian_secant_equation() {
+        // Regression test for #221: the update must maintain an inverse Hessian
+        // approximation, i.e. after one iteration `H_1 y_0 = s_0` must hold. Applying the
+        // Hessian-form SR1 update (`y - H s`) instead yields `H_1 = diag(1, 100)`, the
+        // Hessian itself, and a secant residual of ~1e4 on this problem.
+        let linesearch = MoreThuenteLineSearch::new().with_c(1e-4, 0.9).unwrap();
+        let solver = SR1::new(linesearch);
+        let x0 = vec![1.0, 1.0];
+        let g0 = Quadratic {}.gradient(&x0).unwrap();
+
+        let res = Executor::new(Quadratic {}, solver)
+            .configure(|state| {
+                state
+                    .param(x0.clone())
+                    .inv_hessian(vec![vec![1.0, 0.0], vec![0.0, 1.0]])
+                    .max_iters(1)
+            })
+            .run()
+            .unwrap();
+
+        let x1 = res.state.get_param().unwrap();
+        let g1 = res.state.get_gradient().unwrap();
+        let h1 = res.state.get_inv_hessian().unwrap();
+        let s: Vec<f64> = x1.iter().zip(&x0).map(|(a, b)| a - b).collect();
+        let y: Vec<f64> = g1.iter().zip(&g0).map(|(a, b)| a - b).collect();
+        let hy: Vec<f64> = h1
+            .iter()
+            .map(|row| row.iter().zip(&y).map(|(a, b)| a * b).sum())
+            .collect();
+        let residual: f64 = hy
+            .iter()
+            .zip(&s)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            residual < 1e-12,
+            "secant residual ||H_1 y_0 - s_0|| = {residual}"
+        );
+        // One SR1 update from the identity recovers the exact inverse Hessian here.
+        assert!((h1[0][0] - 1.0).abs() < 1e-12);
+        assert!((h1[1][1] - 0.01).abs() < 1e-12);
+        assert!(h1[0][1].abs() < 1e-12 && h1[1][0].abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_exact_inverse_hessian_is_not_poisoned() {
+        // With the exact inverse Hessian the step reaches the optimum and
+        // `s - H y = 0`, so the denominator is exactly zero and the update must be
+        // skipped instead of producing NaNs via `0 * (1 / 0)`.
+        let linesearch = MoreThuenteLineSearch::new().with_c(1e-4, 0.9).unwrap();
+        let solver = SR1::new(linesearch);
+
+        let res = Executor::new(Quadratic {}, solver)
+            .configure(|state| {
+                state
+                    .param(vec![1.0, 1.0])
+                    .inv_hessian(vec![vec![1.0, 0.0], vec![0.0, 0.01]])
+                    .max_iters(100)
+            })
+            .run()
+            .unwrap();
+
+        assert!(res.state.get_cost().abs() < 1e-24);
+        let h = res.state.get_inv_hessian().unwrap();
+        assert!(h.iter().flatten().all(|v| v.is_finite()));
+        assert!((h[1][1] - 0.01).abs() < 1e-12);
     }
 }
